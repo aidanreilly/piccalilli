@@ -1,6 +1,6 @@
 //! Finds the synth and exchanges messages with it through the kernel raw MIDI device.
 
-use crate::protocol::{self as p, cmd, Preset, Slot, SLOTS};
+use crate::protocol::{self as p, cmd, Model, Preset, Slot, SLOTS};
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -19,7 +19,8 @@ const ATTEMPTS: usize = 3;
 pub struct Port {
     pub path: PathBuf,
     pub name: String,
-    pub is_protein: bool,
+    /// None for devices with an unknown USB ID, such as MIDI adapters.
+    pub model: Option<Model>,
 }
 
 pub fn list_ports() -> Vec<Port> {
@@ -37,11 +38,11 @@ pub fn list_ports() -> Vec<Port> {
             Some(Port {
                 path: e.path(),
                 name: name.unwrap_or_else(|| read("id").trim().to_string()),
-                is_protein: read("usbid").trim() == p::USB_ID,
+                model: Model::ALL.into_iter().find(|m| read("usbid").trim() == m.usb_id()),
             })
         })
         .collect();
-    ports.sort_by(|a, b| b.is_protein.cmp(&a.is_protein).then(a.path.cmp(&b.path)));
+    ports.sort_by(|a, b| b.model.is_some().cmp(&a.model.is_some()).then(a.path.cmp(&b.path)));
     ports
 }
 
@@ -52,6 +53,7 @@ pub enum Error {
     Timeout(&'static str),
     Rejected(u16),
     BadReply(&'static str),
+    WrongSynth { preset: Model, synth: Model },
     Cancelled,
 }
 
@@ -59,10 +61,13 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Error::Open(why) => write!(f, "{why}"),
-            Error::Disconnected => write!(f, "The Protein was disconnected"),
-            Error::Timeout(what) => write!(f, "No reply from the Protein while {what}"),
-            Error::Rejected(code) => write!(f, "The Protein refused the change (code {code})"),
-            Error::BadReply(what) => write!(f, "The Protein sent an unexpected reply while {what}"),
+            Error::Disconnected => write!(f, "The synth was disconnected"),
+            Error::Timeout(what) => write!(f, "No reply from the synth while {what}"),
+            Error::Rejected(code) => write!(f, "The synth refused the change (code {code})"),
+            Error::BadReply(what) => write!(f, "The synth sent an unexpected reply while {what}"),
+            Error::WrongSynth { preset, synth } => {
+                write!(f, "{} presets do not work on the {}", preset.name(), synth.name())
+            }
             Error::Cancelled => write!(f, "Cancelled"),
         }
     }
@@ -79,7 +84,7 @@ pub fn open_port(port: &Port) -> Result<OwnedFd> {
         .map_err(|e| {
             Error::Open(match (e.kind(), e.raw_os_error()) {
                 (_, Some(libc::EBUSY | libc::EAGAIN)) => {
-                    "Another program is using the Protein. Close it, then connect again".into()
+                    "Another program is using the synth. Close it, then connect again".into()
                 }
                 (ErrorKind::PermissionDenied, _) => {
                     format!("No permission to open {}. Add your user to the audio group", port.path.display())
@@ -92,6 +97,9 @@ pub fn open_port(port: &Port) -> Result<OwnedFd> {
 
 pub struct Session {
     io: File,
+    pub model: Model,
+    /// Messages from other models are ignored.
+    listen_to: Vec<Model>,
     pub device_id: u8,
     pub firmware: String,
     seq: u8,
@@ -102,9 +110,12 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn connect(fd: OwnedFd, cancel: Arc<AtomicBool>, reply_timeout: Option<Duration>) -> Result<Self> {
+    /// Without a `model`, ask for each one and use the first that answers.
+    pub fn connect(fd: OwnedFd, model: Option<Model>, cancel: Arc<AtomicBool>, reply_timeout: Option<Duration>) -> Result<Self> {
         let mut s = Self {
             io: fd.into(),
+            model: model.unwrap_or(Model::Protein),
+            listen_to: model.map_or(Model::ALL.to_vec(), |m| vec![m]),
             device_id: 0,
             firmware: String::new(),
             seq: 0,
@@ -116,9 +127,14 @@ impl Session {
         s.drain(Duration::from_millis(50))?;
         for attempt in 1.. {
             let seq = s.next_seq();
-            s.send(&p::message(p::BROADCAST, cmd::VERSION_REQUEST, seq, &[]))?;
+            for model in s.listen_to.clone() {
+                s.send(&p::message(model, p::BROADCAST, cmd::VERSION_REQUEST, seq, &[]))?;
+            }
             match s.wait_for(cmd::VERSION, true, "connecting") {
                 Ok(m) if m.len() >= 20 => {
+                    s.model = p::model_of(&m).ok_or(Error::BadReply("connecting"))?;
+                    s.listen_to = vec![s.model];
+                    s.inbox.clear();
                     s.device_id = m[3];
                     s.firmware = p::read_name(&m[6..18]);
                     break;
@@ -182,7 +198,7 @@ impl Session {
                         0xF7 if !self.partial.is_empty() => {
                             self.partial.push(b);
                             let m = std::mem::take(&mut self.partial);
-                            if p::is_protein(&m) {
+                            if p::model_of(&m).is_some_and(|x| self.listen_to.contains(&x)) {
                                 self.inbox.push_back(m);
                             }
                         }
@@ -252,7 +268,7 @@ impl Session {
             let seq = s.next_seq();
             let [hi, lo] = p::slot_bytes(1);
             let count = [(SLOTS >> 7) as u8, (SLOTS & 0x7F) as u8];
-            s.send(&p::message(s.device_id, cmd::NAMES_REQUEST, seq, &[hi, lo, count[0], count[1]]))?;
+            s.send(&p::message(s.model, s.device_id, cmd::NAMES_REQUEST, seq, &[hi, lo, count[0], count[1]]))?;
             let mut slots: Vec<Slot> = Vec::new();
             for expected in 1u8.. {
                 let part = p::parse_names(&s.wait_for(cmd::NAMES, false, DOING)?).ok_or(Error::BadReply(DOING))?;
@@ -275,7 +291,7 @@ impl Session {
         let mut previous: Option<Preset> = None;
         self.retry(|s| {
             let seq = s.next_seq();
-            s.send(&p::message(s.device_id, cmd::DUMP_REQUEST, seq, &p::slot_bytes(slot)))?;
+            s.send(&p::message(s.model, s.device_id, cmd::DUMP_REQUEST, seq, &p::slot_bytes(slot)))?;
             let mut parts: Vec<Vec<u8>> = Vec::new();
             loop {
                 let m = s.wait_for(cmd::DUMP, false, DOING)?;
@@ -329,7 +345,16 @@ impl Session {
         result
     }
 
+    /// The sound formats differ, so a preset must only ever go to the model it came from.
+    pub fn check_model(&self, preset: &Preset) -> Result<()> {
+        if preset.model() == self.model {
+            return Ok(());
+        }
+        Err(Error::WrongSynth { preset: preset.model(), synth: self.model })
+    }
+
     pub fn write_preset(&mut self, slot: u16, preset: &Preset) -> Result<()> {
+        self.check_model(preset)?;
         self.uninterrupted(|s| {
             let seq = s.next_seq();
             for msg in preset.write_messages(s.device_id, slot, seq) {
@@ -342,7 +367,7 @@ impl Session {
     pub fn erase(&mut self, slot: u16) -> Result<()> {
         self.uninterrupted(|s| {
             let seq = s.next_seq();
-            let msg = p::message(s.device_id, cmd::ERASE, seq, &p::slot_bytes(slot));
+            let msg = p::message(s.model, s.device_id, cmd::ERASE, seq, &p::slot_bytes(slot));
             s.send_and_confirm(&msg)
         })
     }

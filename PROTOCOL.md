@@ -1,6 +1,15 @@
-# Protein SysEx messages
+# Protein and Crema SysEx messages
 
-These notes describe the messages that Chutney 1.0.1 exchanges with the Protein. They come from analysis of the macOS application for interoperability. The preset dump format is confirmed against a bank of 120 presets. The other messages have not been checked on hardware.
+These notes describe the messages that Chutney 1.0.1 exchanges with the Protein and the Crema. They come from analysis of the macOS application for interoperability. The preset dump format is confirmed against a bank of 120 Protein presets. The other messages have not been checked on hardware.
+
+## Differences between the synths
+
+| | Protein | Crema |
+|---|---|---|
+| Model byte | `2F` | `30` |
+| USB ID | `12e6:002f` | `12e6:0030` |
+
+Chutney uses the same code for both synths. The commands, 360 slots, 24-character names, name position, and categories are identical. The Crema values have not been checked on hardware or against a real Crema bank.
 
 ## Message layout
 
@@ -8,7 +17,7 @@ These notes describe the messages that Chutney 1.0.1 exchanges with the Protein.
 |---|---|
 | 0 | `F0` |
 | 1 | `3E`, Waldorf |
-| 2 | `2F`, Protein |
+| 2 | `2F`, Protein, or `30`, Crema |
 | 3 | Device ID, or `7F` for any device |
 | 4 | Command |
 | 5 | Sequence number, 0 to 127 |

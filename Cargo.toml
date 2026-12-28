@@ -1,8 +1,8 @@
 [package]
 name = "piccalilli"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
-description = "Preset librarian for the Waldorf Protein on Linux"
+description = "Preset librarian for the Waldorf Protein and Crema on Linux"
 license = "MIT"
 
 [dependencies]

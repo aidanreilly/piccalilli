@@ -1,6 +1,6 @@
 use crate::device::Port;
 use crate::library::{self, Entry};
-use crate::protocol::{self as p, Preset, Slot, CATEGORIES, NAME_LEN, SLOTS};
+use crate::protocol::{self as p, Model, Preset, Slot, CATEGORIES, NAME_LEN, SLOTS};
 use crate::worker::{self, plan_slots, Cmd, Event};
 use eframe::egui::{self, Align, Align2, Color32, FontId, Key, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui};
 use std::collections::BTreeSet;
@@ -24,7 +24,7 @@ const ROW: f32 = 27.0;
 enum Link {
     Off,
     Connecting,
-    On { firmware: String },
+    On { model: Model, firmware: String },
 }
 
 #[derive(Clone)]
@@ -113,7 +113,7 @@ fn count(n: usize) -> String {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, simulate: bool) -> Self {
+    pub fn new(cc: &eframe::CreationContext, simulate: Option<Model>) -> Self {
         style(&cc.egui_ctx);
         let (tx, worker_rx) = channel();
         let (worker_tx, rx) = channel();
@@ -121,15 +121,15 @@ impl App {
         let cancel = Arc::new(AtomicBool::new(false));
         let (ctx, flag) = (cc.egui_ctx.clone(), cancel.clone());
         std::thread::spawn(move || worker::run(worker_rx, worker_tx, flag, Box::new(move || ctx.request_repaint())));
-        if simulate {
-            let _ = tx.send(Cmd::ConnectSimulator);
+        if let Some(model) = simulate {
+            let _ = tx.send(Cmd::ConnectSimulator(model));
         }
         let folder = library::load_folder();
         let mut app = Self {
             tx, rx, cancel, picked_tx, picked_rx,
             ports: vec![],
             link: Link::Off,
-            auto_connect: !simulate,
+            auto_connect: simulate.is_none(),
             slots: vec![],
             folder,
             entries: vec![],
@@ -168,16 +168,30 @@ impl App {
     }
 
     fn connected(&self) -> bool {
-        matches!(self.link, Link::On { .. })
+        self.model().is_some()
+    }
+
+    fn model(&self) -> Option<Model> {
+        match self.link {
+            Link::On { model, .. } => Some(model),
+            _ => None,
+        }
+    }
+
+    /// Explains why these presets cannot go to the connected synth, if they cannot.
+    fn mismatch<'a>(&self, mut presets: impl Iterator<Item = &'a Preset>) -> Option<String> {
+        let synth = self.model()?;
+        let wrong = presets.find(|x| x.model() != synth)?.model();
+        Some(format!("{} presets do not work on the {}", wrong.name(), synth.name()))
     }
 
     fn receive(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 Event::Ports(ports) => {
-                    let had = self.ports.iter().any(|x| x.is_protein);
+                    let had = self.ports.iter().any(|x| x.model.is_some());
                     self.ports = ports;
-                    let found = self.ports.iter().find(|x| x.is_protein).cloned();
+                    let found = self.ports.iter().find(|x| x.model.is_some()).cloned();
                     if found.is_none() {
                         // Unplugging clears an earlier manual disconnect.
                         self.auto_connect = true;
@@ -187,9 +201,9 @@ impl App {
                     }
                 }
                 Event::Connecting => self.link = Link::Connecting,
-                Event::Connected { firmware } => {
-                    self.status = Ok("Protein connected".into());
-                    self.link = Link::On { firmware };
+                Event::Connected { model, firmware } => {
+                    self.status = Ok(format!("{} connected", model.name()));
+                    self.link = Link::On { model, firmware };
                 }
                 Event::Disconnected(why) => {
                     self.link = Link::Off;
@@ -240,7 +254,7 @@ impl App {
                     text += &format!(". Skipped {} already in the library", r.duplicates);
                 }
                 if r.unreadable > 0 {
-                    text += &format!(". {} had data that is not a Protein preset", if r.unreadable == 1 { "1 file".into() } else { format!("{} files", r.unreadable) });
+                    text += &format!(". {} had data that is not a Protein or Crema preset", if r.unreadable == 1 { "1 file".into() } else { format!("{} files", r.unreadable) });
                 }
                 if r.added == 0 && r.unreadable > 0 { Err(text) } else { Ok(text) }
             }
@@ -272,6 +286,10 @@ impl App {
             self.status = Err("This file has no slot numbers. Import it into the library, then upload the presets".into());
             return;
         }
+        if let Some(why) = self.mismatch(items.iter().map(|(_, x)| x)) {
+            self.status = Err(why);
+            return;
+        }
         self.dialog = Some(Dialog::Confirm {
             title: "Restore this backup?".into(),
             body: format!("{} will be written back to their original slots, replacing what is there now. Other slots stay as they are.", count(items.len())),
@@ -285,8 +303,12 @@ impl App {
         if presets.is_empty() || !self.connected() {
             return;
         }
+        if let Some(why) = self.mismatch(presets.iter()) {
+            self.status = Err(why);
+            return;
+        }
         let Some(targets) = plan_slots(&self.slots, presets.len(), start) else {
-            self.status = Err(format!("There is not enough room on the Protein for {}", count(presets.len())));
+            self.status = Err(format!("There is not enough room on the synth for {}", count(presets.len())));
             return;
         };
         let occupied: Vec<&Slot> = targets.iter().map(|s| &self.slots[*s as usize - 1]).filter(|s| s.preset.is_some()).collect();
@@ -330,7 +352,7 @@ impl App {
             return;
         }
         self.dialog = Some(Dialog::Confirm {
-            title: format!("Delete {} from the Protein?", count(slots.len())),
+            title: format!("Delete {} from the {}?", count(slots.len()), self.model().map_or("synth", Model::name)),
             body: "The slots become empty. The backup made before the first change in this session still holds these sounds if they were on the synth then.".into(),
             action: "Delete".into(),
             cmd: Cmd::Erase { slots, library: self.folder.clone() },
@@ -345,8 +367,8 @@ impl App {
         ui.horizontal_centered(|ui| {
             ui.label(RichText::new("Piccalilli").size(20.0).strong().color(MUSTARD));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| match &self.link {
-                Link::On { firmware } => {
-                    let text = format!("Protein connected, firmware {firmware}");
+                Link::On { model, firmware } => {
+                    let text = format!("{} connected, firmware {firmware}", model.name());
                     if ui.add_enabled(self.busy.is_none(), egui::Button::new("Disconnect")).clicked() {
                         self.auto_connect = false;
                         let _ = self.tx.send(Cmd::Disconnect);
@@ -354,14 +376,14 @@ impl App {
                     ui.label(RichText::new(text).color(MUTED));
                 }
                 Link::Connecting => {
-                    ui.label(RichText::new("Connecting to the Protein").color(MUTED));
+                    ui.label(RichText::new("Connecting").color(MUTED));
                     ui.spinner();
                 }
                 Link::Off => {
                     let mut chosen = None;
                     ui.menu_button("Connect", |ui| {
                         for port in &self.ports {
-                            let label = if port.is_protein { format!("{} (Protein)", port.name) } else { port.name.clone() };
+                            let label = port.model.map_or(port.name.clone(), |m| format!("{} ({})", port.name, m.name()));
                             if ui.button(label).clicked() {
                                 chosen = Some(port.clone());
                             }
@@ -452,7 +474,7 @@ impl App {
         let area = ui.available_rect_before_wrap();
         if visible.is_empty() {
             let text = if self.entries.is_empty() {
-                "No presets here yet. Import a .syx file, or drag presets across from the Protein."
+                "No presets here yet. Import a .syx file, or drag presets across from the synth."
             } else {
                 "No presets match this search."
             };
@@ -475,7 +497,12 @@ impl App {
 
     fn library_row(&mut self, ui: &mut Ui, id: usize, visible: &[usize]) {
         let e = &self.entries[id];
-        let detail = e.bank.clone();
+        // Say which synth a preset is for when the library holds both kinds.
+        let mixed = self.entries.iter().any(|x| x.preset.model() != self.entries[0].preset.model());
+        let bank = e.bank.as_ref().map(|b| format!("in {b}"));
+        let model = mixed.then(|| e.preset.model().name().to_string());
+        let detail = [model, bank].into_iter().flatten().collect::<Vec<_>>().join(", ");
+        let detail = (!detail.is_empty()).then_some(detail);
         let r = row(ui, self.lib.selected.contains(&id), None, Some((&e.name, e.category)), detail.as_deref());
         self.row_input(&r, Side::Library, id, visible);
         r.dnd_set_drag_payload(Drag::Library);
@@ -518,7 +545,7 @@ impl App {
     fn device_pane(&mut self, ui: &mut Ui) {
         let used = self.slots.iter().filter(|s| s.preset.is_some()).count();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Protein").size(16.0).strong());
+            ui.label(RichText::new(self.model().map_or("Synth", Model::name)).size(16.0).strong());
             if self.connected() {
                 ui.label(RichText::new(format!("{used} of {SLOTS} slots used")).color(MUTED));
             }
@@ -545,17 +572,20 @@ impl App {
         });
         let area = ui.available_rect_before_wrap();
         if !self.connected() {
-            let missing = !self.ports.iter().any(|x| x.is_protein);
+            let missing = !self.ports.iter().any(|x| x.model.is_some());
             let text = match self.link {
                 Link::Connecting => "Reading the preset list.",
-                _ if missing => "Plug in the Protein with a USB cable. It connects by itself.",
-                _ => "The Protein is plugged in but not connected.",
+                _ if missing => "Plug in a Protein or Crema with a USB cable. It connects by itself.",
+                _ => "The synth is plugged in but not connected.",
             };
             empty(ui, text);
             if matches!(self.link, Link::Off) && missing {
-                let at = Rect::from_center_size(area.center() + egui::vec2(0.0, 40.0), egui::vec2(210.0, 28.0));
-                if ui.put(at, egui::Button::new("Try a simulated Protein")).clicked() {
-                    self.connect(Cmd::ConnectSimulator);
+                for (i, model) in Model::ALL.into_iter().enumerate() {
+                    let at = area.center() + egui::vec2(0.0, 40.0 + 36.0 * i as f32);
+                    let at = Rect::from_center_size(at, egui::vec2(210.0, 28.0));
+                    if ui.put(at, egui::Button::new(format!("Try a simulated {}", model.name()))).clicked() {
+                        self.connect(Cmd::ConnectSimulator(model));
+                    }
                 }
             }
             return;
@@ -727,7 +757,7 @@ impl eframe::App for App {
             let size = egui::vec2(104.0, 36.0);
             for (dy, label, hint, enabled, up) in [
                 (-23.0, "Upload", "Copy the selected library presets to empty slots", free && !self.lib.selected.is_empty(), true),
-                (23.0, "Download", "Copy the selected Protein presets to the library", free && !self.selected_slots().is_empty(), false),
+                (23.0, "Download", "Copy the selected synth presets to the library", free && !self.selected_slots().is_empty(), false),
             ] {
                 let rect = Rect::from_center_size(mid + egui::vec2(0.0, dy), size);
                 let text = RichText::new(label).strong();
@@ -787,7 +817,7 @@ fn row(ui: &mut Ui, selected: bool, slot: Option<u16>, preset: Option<(&str, u8)
     let painter = ui.painter_at(clip);
     let end = painter.text(egui::pos2(x, y), Align2::LEFT_CENTER, name, FontId::proportional(14.5), TEXT);
     if let Some(d) = detail {
-        painter.text(egui::pos2(end.right() + 10.0, y), Align2::LEFT_CENTER, format!("in {d}"), FontId::proportional(12.5), MUTED);
+        painter.text(egui::pos2(end.right() + 10.0, y), Align2::LEFT_CENTER, d, FontId::proportional(12.5), MUTED);
     }
     r
 }

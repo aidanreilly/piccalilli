@@ -1,6 +1,6 @@
-//! A stand-in Protein for trying the app and testing it without hardware.
+//! A stand-in Protein or Crema for trying the app and testing it without hardware.
 
-use crate::protocol::{self as p, cmd, Preset, SLOTS};
+use crate::protocol::{self as p, cmd, Model, Preset, SLOTS};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
@@ -20,7 +20,7 @@ pub struct Faults {
     pub unplug_after: Option<usize>,
 }
 
-pub fn demo_memory() -> Memory {
+pub fn demo_memory(model: Model) -> Memory {
     let names = [
         ("Glass Harbour", 2), ("Low Tide", 5), ("Copper Wire", 4), ("Night Bus", 12), ("Paper Organ", 6),
         ("Rust Belt", 11), ("Slow Comet", 2), ("Tin Choir", 13), ("Rubber Stamp", 5), ("Pin Drop", 8),
@@ -29,19 +29,19 @@ pub fn demo_memory() -> Memory {
     ];
     let mem = names.iter().enumerate().map(|(i, (n, c))| {
         let slot = if i < 14 { i + 1 } else { i + 5 };
-        (slot as u16, p::demo_preset(n, *c))
+        (slot as u16, p::demo_preset(model, n, *c))
     });
     Arc::new(Mutex::new(mem.collect()))
 }
 
-pub fn spawn(memory: Memory, faults: Faults) -> OwnedFd {
+pub fn spawn(model: Model, memory: Memory, faults: Faults) -> OwnedFd {
     let (ours, theirs) = UnixStream::pair().expect("socket pair");
     theirs.set_nonblocking(true).expect("nonblocking socket");
-    std::thread::spawn(move || run(ours, memory, faults));
+    std::thread::spawn(move || run(ours, model, memory, faults));
     theirs.into()
 }
 
-fn run(mut io: UnixStream, memory: Memory, faults: Faults) {
+fn run(mut io: UnixStream, model: Model, memory: Memory, faults: Faults) {
     let mut data = Vec::new();
     let mut buf = [0u8; 4096];
     let mut incoming: Vec<Vec<u8>> = Vec::new();
@@ -57,10 +57,10 @@ fn run(mut io: UnixStream, memory: Memory, faults: Faults) {
             if faults.unplug_after.is_some_and(|n| count > n) {
                 return;
             }
-            if faults.drop_every.is_some_and(|n| count % n == 0) || !p::is_protein(&msg) {
+            if faults.drop_every.is_some_and(|n| count % n == 0) || p::model_of(&msg) != Some(model) {
                 continue;
             }
-            let replies = answer(&msg, &memory, &mut incoming, &faults);
+            let replies = answer(model, &msg, &memory, &mut incoming, &faults);
             // Active sensing in front, as real devices do.
             if io.write_all(&[0xFE]).and_then(|_| io.write_all(&replies.concat())).is_err() {
                 return;
@@ -69,12 +69,12 @@ fn run(mut io: UnixStream, memory: Memory, faults: Faults) {
     }
 }
 
-fn answer(m: &[u8], memory: &Memory, incoming: &mut Vec<Vec<u8>>, faults: &Faults) -> Vec<Vec<u8>> {
+fn answer(model: Model, m: &[u8], memory: &Memory, incoming: &mut Vec<Vec<u8>>, faults: &Faults) -> Vec<Vec<u8>> {
     let seq = m[5];
     let mut mem = memory.lock().unwrap();
-    let ack = |code: u8| vec![p::message(0, cmd::ACK, seq, &[0, code])];
+    let ack = |code: u8| vec![p::message(model, 0, cmd::ACK, seq, &[0, code])];
     match m[4] {
-        cmd::VERSION_REQUEST => vec![p::message(0, cmd::VERSION, seq, b"SIM 1.0     ")],
+        cmd::VERSION_REQUEST => vec![p::message(model, 0, cmd::VERSION, seq, b"SIM 1.0     ")],
         cmd::NAMES_REQUEST => {
             const PER: u16 = 24;
             let total = SLOTS.div_ceil(PER) as u8;
@@ -92,7 +92,7 @@ fn answer(m: &[u8], memory: &Memory, incoming: &mut Vec<Vec<u8>>, faults: &Fault
                         }
                         payload.extend(record);
                     }
-                    p::message(0, cmd::NAMES, seq, &payload)
+                    p::message(model, 0, cmd::NAMES, seq, &payload)
                 })
                 .collect()
         }

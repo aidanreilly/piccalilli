@@ -2,7 +2,7 @@
 
 use crate::device::{self, Error, Port, Session};
 use crate::library;
-use crate::protocol::{build_bank, Preset, Slot, SLOTS};
+use crate::protocol::{build_bank, Model, Preset, Slot, SLOTS};
 use crate::sim;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 pub enum Cmd {
     Connect(Port),
-    ConnectSimulator,
+    ConnectSimulator(Model),
     Disconnect,
     Refresh,
     Write { items: Vec<(u16, Preset)>, library: PathBuf },
@@ -28,7 +28,7 @@ pub enum Cmd {
 pub enum Event {
     Ports(Vec<Port>),
     Connecting,
-    Connected { firmware: String },
+    Connected { model: Model, firmware: String },
     Disconnected(Option<String>),
     Slots(Vec<Slot>),
     Progress { label: &'static str, done: usize, total: usize },
@@ -97,12 +97,14 @@ impl Worker {
 
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Connect(port) => self.connect(device::open_port(&port)),
-            Cmd::ConnectSimulator => self.connect(Ok(sim::spawn(sim::demo_memory(), Default::default()))),
+            Cmd::Connect(port) => self.connect(device::open_port(&port), port.model),
+            Cmd::ConnectSimulator(model) => {
+                self.connect(Ok(sim::spawn(model, sim::demo_memory(model), Default::default())), Some(model))
+            },
             Cmd::Disconnect => self.drop_session(None),
             other => {
                 let outcome = if self.session.is_none() {
-                    Err("Connect the Protein first".into())
+                    Err("Connect a synth first".into())
                 } else {
                     self.transfer(other)
                 };
@@ -111,17 +113,17 @@ impl Worker {
         }
     }
 
-    fn connect(&mut self, fd: Result<std::os::fd::OwnedFd, Error>) {
+    fn connect(&mut self, fd: Result<std::os::fd::OwnedFd, Error>, model: Option<Model>) {
         self.session = None;
         self.backed_up = false;
         self.emit(Event::Connecting);
-        let result = fd.and_then(|fd| Session::connect(fd, self.cancel.clone(), None)).and_then(|mut s| {
+        let result = fd.and_then(|fd| Session::connect(fd, model, self.cancel.clone(), None)).and_then(|mut s| {
             let slots = s.read_names()?;
             Ok((s, slots))
         });
         match result {
             Ok((s, slots)) => {
-                self.emit(Event::Connected { firmware: s.firmware.clone() });
+                self.emit(Event::Connected { model: s.model, firmware: s.firmware.clone() });
                 self.session = Some(s);
                 self.slots = slots;
                 self.emit(Event::Slots(self.slots.clone()));
@@ -164,11 +166,11 @@ impl Worker {
         let filled: Vec<u16> = self.slots.iter().filter(|s| s.preset.is_some()).map(|s| s.number).collect();
         let mut presets = Vec::new();
         for (i, slot) in filled.iter().enumerate() {
-            self.progress("Backing up the Protein", i, filled.len());
+            self.progress("Backing up the synth", i, filled.len());
             let preset = self.read(*slot).map_err(|e| (e, format!(". The backup stopped at slot {slot} and nothing was changed")))?;
             presets.push((Some(*slot), preset));
         }
-        let stem = format!("Protein {}", chrono::Local::now().format("%Y-%m-%d %H.%M.%S"));
+        let stem = format!("{} {}", self.session().model.name(), chrono::Local::now().format("%Y-%m-%d %H.%M.%S"));
         let path = library::save_new(&library::backup_folder(library), &stem, &build_bank(&presets))
             .map_err(|e| (Error::Open(format!("Cannot save the backup: {e}")), String::new()))?;
         self.backed_up = true;
@@ -209,6 +211,9 @@ impl Worker {
                 Ok(format!("Downloaded {}", plural(total)))
             }
             Cmd::Write { items, library } => {
+                for (_, preset) in &items {
+                    self.session().check_model(preset).map_err(|e| (e, ". Nothing was changed".into()))?;
+                }
                 self.ensure_backup(&library)?;
                 let total = items.len();
                 for (i, (slot, preset)) in items.iter().enumerate() {
@@ -226,7 +231,7 @@ impl Worker {
                     self.session().erase(*slot).map_err(|e| (e, format!(". Deleted {i} of {total}")))?;
                     self.set_slot(*slot, None);
                 }
-                Ok(format!("Deleted {} from the Protein", plural(total)))
+                Ok(format!("Deleted {} from the {}", plural(total), self.session().model.name()))
             }
             Cmd::Rename { slot, name, library } => {
                 self.ensure_backup(&library)?;
@@ -262,7 +267,7 @@ impl Worker {
                 self.set_slot(from, displaced.as_ref());
                 Ok(if swap { format!("Swapped slots {from} and {to}") } else { format!("Moved slot {from} to {to}") })
             }
-            Cmd::Connect(_) | Cmd::ConnectSimulator | Cmd::Disconnect => unreachable!("handled earlier"),
+            Cmd::Connect(_) | Cmd::ConnectSimulator(_) | Cmd::Disconnect => unreachable!("handled earlier"),
         }
     }
 
@@ -287,7 +292,7 @@ pub fn plan_slots(slots: &[Slot], count: usize, start: Option<u16>) -> Option<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{parse_bank, sample};
+    use crate::protocol::{demo_preset, parse_bank, sample};
     use crate::sim::{Faults, Memory};
     use std::fs;
     use std::sync::mpsc::channel;
@@ -300,10 +305,14 @@ mod tests {
     }
 
     fn rig(tag: &str, faults: Faults) -> Rig {
-        let mem = sim::demo_memory();
+        rig_for(Model::Protein, tag, faults)
+    }
+
+    fn rig_for(model: Model, tag: &str, faults: Faults) -> Rig {
+        let mem = sim::demo_memory(model);
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut s = Session::connect(sim::spawn(mem.clone(), faults), cancel.clone(), Some(Duration::from_millis(150))).unwrap();
+        let mut s = Session::connect(sim::spawn(model, mem.clone(), faults), None, cancel.clone(), Some(Duration::from_millis(150))).unwrap();
         let slots = s.read_names().unwrap();
         let dir = std::env::temp_dir().join(format!("piccalilli-w-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -356,6 +365,42 @@ mod tests {
         let e = library::scan(&library);
         assert_eq!((e[0].name.as_str(), e[0].category), ("Renamed", 9));
         fs::remove_dir_all(&r.dir).unwrap();
+    }
+
+    #[test]
+    fn crema_round_trip() {
+        let mut r = rig_for(Model::Crema, "crema", Faults::default());
+        assert_eq!(r.w.session().model, Model::Crema);
+        let library = r.dir.clone();
+        r.go(Cmd::Rename { slot: 1, name: "Foam".into(), library: library.clone() }).unwrap();
+        r.go(Cmd::Download { slots: vec![1], library: library.clone() }).unwrap();
+        let entry = library::scan(&library).remove(0);
+        assert_eq!((entry.name.as_str(), entry.preset.model()), ("Foam", Model::Crema));
+        r.go(Cmd::Write { items: vec![(200, entry.preset)], library }).unwrap();
+        assert_eq!(r.name(200).as_deref(), Some("Foam"));
+        let backups = r.backups();
+        assert!(backups[0].file_name().unwrap().to_string_lossy().starts_with("Crema "));
+        fs::remove_dir_all(&r.dir).unwrap();
+    }
+
+    #[test]
+    fn presets_never_go_to_the_wrong_synth() {
+        for (synth, other) in [(Model::Protein, Model::Crema), (Model::Crema, Model::Protein)] {
+            let mut r = rig_for(synth, "wrong", Faults::default());
+            let before = r.mem.lock().unwrap().clone();
+            let items = vec![(1, demo_preset(synth, "ok", 1)), (2, demo_preset(other, "wrong", 1))];
+            let err = r.go(Cmd::Write { items, library: r.dir.clone() }).unwrap_err();
+            assert!(err.contains("do not work on") && err.contains("Nothing was changed"), "{err}");
+            assert!(r.w.session().write_preset(2, &demo_preset(other, "wrong", 1)).is_err());
+            assert_eq!(*r.mem.lock().unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn a_known_usb_id_only_talks_to_that_synth() {
+        let fd = sim::spawn(Model::Crema, sim::demo_memory(Model::Crema), Faults::default());
+        let wait = Some(Duration::from_millis(50));
+        assert!(Session::connect(fd, Some(Model::Protein), Default::default(), wait).is_err());
     }
 
     #[test]

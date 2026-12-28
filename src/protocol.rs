@@ -1,15 +1,46 @@
-//! Waldorf Protein SysEx messages. See PROTOCOL.md for the full description.
+//! Waldorf Protein and Crema SysEx messages. See PROTOCOL.md for the full description.
 
 pub const SLOTS: u16 = 360;
 pub const NAME_LEN: usize = 24;
-pub const USB_ID: &str = "12e6:002f";
 
 const SYSEX: u8 = 0xF0;
 const END: u8 = 0xF7;
 const WALDORF: u8 = 0x3E;
-const PROTEIN: u8 = 0x2F;
 const FILE_MARKER: u8 = 0x7D;
 pub const BROADCAST: u8 = 0x7F;
+
+/// The synths share one protocol and differ in their model byte and USB ID. Their sounds
+/// are not interchangeable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Model {
+    Protein,
+    Crema,
+}
+
+impl Model {
+    pub const ALL: [Model; 2] = [Model::Protein, Model::Crema];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Model::Protein => "Protein",
+            Model::Crema => "Crema",
+        }
+    }
+
+    pub fn usb_id(self) -> &'static str {
+        match self {
+            Model::Protein => "12e6:002f",
+            Model::Crema => "12e6:0030",
+        }
+    }
+
+    fn byte(self) -> u8 {
+        match self {
+            Model::Protein => 0x2F,
+            Model::Crema => 0x30,
+        }
+    }
+}
 
 pub mod cmd {
     pub const ACK: u8 = 0x0F;
@@ -67,12 +98,16 @@ pub fn is_valid(msg: &[u8]) -> bool {
         && msg[n - 2] == checksum(msg)
 }
 
-pub fn is_protein(msg: &[u8]) -> bool {
-    is_valid(msg) && msg[1] == WALDORF && msg[2] == PROTEIN
+/// The synth a message belongs to. None if it is damaged or from something else.
+pub fn model_of(msg: &[u8]) -> Option<Model> {
+    if !is_valid(msg) || msg[1] != WALDORF {
+        return None;
+    }
+    Model::ALL.into_iter().find(|m| m.byte() == msg[2])
 }
 
-pub fn message(device: u8, command: u8, seq: u8, payload: &[u8]) -> Vec<u8> {
-    let mut m = vec![SYSEX, WALDORF, PROTEIN, device, command, seq];
+pub fn message(model: Model, device: u8, command: u8, seq: u8, payload: &[u8]) -> Vec<u8> {
+    let mut m = vec![SYSEX, WALDORF, model.byte(), device, command, seq];
     m.extend_from_slice(payload);
     m.extend_from_slice(&[0, END]);
     seal(&mut m);
@@ -82,6 +117,7 @@ pub fn message(device: u8, command: u8, seq: u8, payload: &[u8]) -> Vec<u8> {
 /// One complete preset: every message of its dump, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preset {
+    model: Model,
     parts: Vec<Vec<u8>>,
 }
 
@@ -91,15 +127,20 @@ impl Preset {
         if total == 0 || total > 127 || parts[0].len() < NAME + NAME_LEN + 2 {
             return None;
         }
+        let model = model_of(&parts[0])?;
         let ok = parts.iter().enumerate().all(|(i, m)| {
-            is_protein(m)
+            model_of(m) == Some(model)
                 && m.len() >= 10
                 && m[4] == cmd::DUMP
                 && m[TOTAL] as usize == total
                 && m[PART] as usize == i + 1
                 && m[SEQ] == parts[0][SEQ]
         });
-        ok.then_some(Self { parts })
+        ok.then_some(Self { model, parts })
+    }
+
+    pub fn model(&self) -> Model {
+        self.model
     }
 
     pub fn name(&self) -> String {
@@ -133,7 +174,7 @@ impl Preset {
             .map(|m| {
                 let mut payload = vec![hi, lo];
                 payload.extend_from_slice(&m[TOTAL..m.len() - 2]);
-                message(device, cmd::WRITE, seq, &payload)
+                message(self.model, device, cmd::WRITE, seq, &payload)
             })
             .collect()
     }
@@ -144,13 +185,15 @@ impl Preset {
 
     /// Compare the sound data, ignoring the device ID and message counter.
     pub fn same_sound(&self, other: &Self) -> bool {
-        self.parts.len() == other.parts.len()
+        self.model == other.model
+            && self.parts.len() == other.parts.len()
             && self.parts.iter().zip(&other.parts).all(|(a, b)| a[TOTAL..a.len() - 2] == b[TOTAL..b.len() - 2])
     }
 
     /// Rebuild a dump from write messages. Used by the simulator.
     pub fn from_write_messages(msgs: &[Vec<u8>]) -> Option<Self> {
-        Self::from_parts(msgs.iter().map(|m| message(m[3], cmd::DUMP, 1, &m[8..m.len() - 2])).collect())
+        let model = model_of(msgs.first()?)?;
+        Self::from_parts(msgs.iter().map(|m| message(model, m[3], cmd::DUMP, 1, &m[8..m.len() - 2])).collect())
     }
 
     pub fn parts(&self) -> &[Vec<u8>] {
@@ -185,7 +228,7 @@ pub struct NamesPart {
 const RECORD: usize = 32;
 
 pub fn parse_names(m: &[u8]) -> Option<NamesPart> {
-    if !is_protein(m) || m[4] != cmd::NAMES || m.len() < 12 + RECORD || (m.len() - 12) % RECORD != 0 {
+    if model_of(m).is_none() || m[4] != cmd::NAMES || m.len() < 12 + RECORD || (m.len() - 12) % RECORD != 0 {
         return None;
     }
     let first = slot_from_bytes(m[8], m[9]);
@@ -228,7 +271,7 @@ pub fn split_messages(data: &[u8]) -> Vec<&[u8]> {
 #[derive(Default)]
 pub struct Bank {
     pub presets: Vec<(Option<u16>, Preset)>,
-    /// Messages that did not belong to a complete Protein preset.
+    /// Messages that did not belong to a complete preset.
     pub skipped: usize,
 }
 
@@ -243,7 +286,7 @@ pub fn parse_bank(data: &[u8]) -> Bank {
             slot = Some(slot_from_bytes(m[6] & 7, m[7])).filter(|s| *s <= SLOTS);
             continue;
         }
-        if !is_protein(m) || m[4] != cmd::DUMP || m.len() < 10 {
+        if model_of(m).is_none() || m[4] != cmd::DUMP || m.len() < 10 {
             bank.skipped += 1 + parts.len();
             parts.clear();
             slot = None;
@@ -285,11 +328,11 @@ pub fn build_bank(presets: &[(Option<u16>, Preset)]) -> Vec<u8> {
 
 #[cfg(test)]
 pub fn sample(name: &str, category: u8) -> Preset {
-    demo_preset(name, category)
+    demo_preset(Model::Protein, name, category)
 }
 
 /// A made-up preset with the real message layout and no usable sound.
-pub fn demo_preset(name: &str, category: u8) -> Preset {
+pub fn demo_preset(model: Model, name: &str, category: u8) -> Preset {
     let sizes = [1016usize, 990, 990, 990, 990, 720];
     let parts = sizes
         .iter()
@@ -297,7 +340,7 @@ pub fn demo_preset(name: &str, category: u8) -> Preset {
         .map(|(i, len)| {
             let mut payload = vec![sizes.len() as u8, i as u8 + 1];
             payload.extend((0..len - 10).map(|k| ((k * 7 + i) & 0x7F) as u8));
-            message(0, cmd::DUMP, 1, &payload)
+            message(model, 0, cmd::DUMP, 1, &payload)
         })
         .collect();
     let mut p = Preset::from_parts(parts).expect("demo preset is well formed");
@@ -313,7 +356,8 @@ mod tests {
     #[test]
     fn requests_match_the_documented_bytes() {
         // Sum of 3E 2F 7F 40 05 is 0x131, which leaves 0x31 in seven bits.
-        assert_eq!(message(BROADCAST, cmd::VERSION_REQUEST, 5, &[]), [0xF0, 0x3E, 0x2F, 0x7F, 0x40, 5, 0x31, 0xF7]);
+        assert_eq!(message(Model::Protein, BROADCAST, cmd::VERSION_REQUEST, 5, &[]), [0xF0, 0x3E, 0x2F, 0x7F, 0x40, 5, 0x31, 0xF7]);
+        assert_eq!(message(Model::Crema, BROADCAST, cmd::VERSION_REQUEST, 5, &[]), [0xF0, 0x3E, 0x30, 0x7F, 0x40, 5, 0x32, 0xF7]);
         assert_eq!(slot_bytes(1), [0, 0]);
         assert_eq!(slot_bytes(129), [1, 0]);
         assert_eq!(slot_bytes(360), [2, 103]);
@@ -359,9 +403,23 @@ mod tests {
     fn write_messages_carry_the_sound_unchanged() {
         let p = sample("write", 4);
         let msgs = p.write_messages(3, 200, 9);
-        assert!(msgs.iter().all(|m| is_protein(m) && m[3] == 3 && m[4] == cmd::WRITE && m[5] == 9));
+        assert!(msgs.iter().all(|m| model_of(m) == Some(Model::Protein) && m[3] == 3 && m[4] == cmd::WRITE && m[5] == 9));
         assert_eq!(&msgs[0][6..8], &slot_bytes(200));
         assert!(Preset::from_write_messages(&msgs).unwrap().same_sound(&p));
+    }
+
+    #[test]
+    fn banks_keep_the_two_synths_apart() {
+        let protein = demo_preset(Model::Protein, "same", 1);
+        let crema = demo_preset(Model::Crema, "same", 1);
+        assert!(!protein.same_sound(&crema));
+        let presets = vec![(Some(1), protein.clone()), (Some(1), crema.clone())];
+        let bank = parse_bank(&build_bank(&presets));
+        assert_eq!((bank.presets, bank.skipped), (presets, 0));
+        // A dump that mixes messages from both is damaged.
+        let mut parts = protein.parts().to_vec();
+        parts[3] = crema.parts()[3].clone();
+        assert!(Preset::from_parts(parts).is_none());
     }
 
     /// Set PICCALILLI_TEST_BANK to a real .syx bank to check it survives a round trip.
