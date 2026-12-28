@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Piccalilli
+Comment=Preset librarian for the Waldorf Protein
+Exec=piccalilli
+Icon=piccalilli
+Terminal=false
+Categories=AudioVideo;Audio;Midi;
+StartupWMClass=piccalilli

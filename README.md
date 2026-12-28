@@ -1,0 +1,87 @@
+# Piccalilli
+
+Piccalilli is a preset librarian for the Waldorf Protein on Linux. You can browse all 360 slots, copy presets to and from a folder on disk, and rename, move, delete, back up and restore them over USB.
+
+## About the name
+
+Waldorf's own librarian is called Chutney. Piccalilli is a British relish of chopped vegetables in a mustard and turmeric sauce, and a close cousin of chutney: both go back to British cooks copying Indian pickles and relishes. It's a different jar from the same shelf.
+
+## About the project
+
+Piccalilli is an independent project with no connection to Waldorf Music. It does the same job as Waldorf's Chutney, which runs on macOS and Windows only.
+
+> **Note:** Version 0.1.0 has been tested against a simulated Protein and a real `.syx` bank. It hasn't been tested on a real synth yet. **Always** make a backup before you change anything, for example with "Back up all".
+
+## Installing
+
+Unpack the archive and run the install script:
+
+```
+$ ./install.sh
+```
+
+This copies the program to `~/.local/bin/piccalilli` and adds it to your application menu. Run `./install.sh --remove` to uninstall it.
+
+The binary is for 64-bit x86 and requires glibc 2.28 or later. It also requires OpenGL, which nearly every desktop has already.
+
+## Getting started
+
+1. Update the Protein to the latest firmware.
+2. Close any program that uses the Protein's MIDI port, for example a DAW.
+3. Plug in the Protein with a USB cable and start Piccalilli. It connects by itself.
+
+If you want to look around without a synth, start it with a simulated one:
+
+```
+$ piccalilli --simulate
+```
+
+## Using it
+
+* Drag presets between the library and the Protein. Dropping several presets on a slot fills that slot and the ones after it.
+* Drag a preset to another slot on the Protein to move it. If the slot is in use, you can swap the two or replace what's there.
+* Right-click a preset to rename it, change its category or delete it.
+* Use Ctrl or Shift when you click to select several presets.
+* Use "Import" to split a `.syx` bank into single presets. You can also drop files on the window.
+
+## Backups
+
+Before the first change in each connection, Piccalilli reads every preset on the synth and saves them to one file in `~/Music/Piccalilli/Backups`. If that backup fails, nothing is written.
+
+"Restore" puts the presets in a backup back in their original slots. Slots that were empty when you made the backup are left alone.
+
+Files that you delete from the library move to its `Deleted` folder.
+
+## Oh no! It can't connect
+
+* "Another program is using the Protein": raw MIDI ports have one user at a time. Close the other program and connect again.
+* "No permission to open /dev/snd/...": add yourself to the `audio` group, then log out and back in:
+
+  ```
+  $ sudo usermod -aG audio $USER
+  ```
+* "No reply from the Protein": check the firmware version, and set the device ID to 0 in the Protein's MIDI settings.
+
+To check that Linux sees the synth, look for the USB ID `12e6:002f`:
+
+```
+$ cat /proc/asound/card*/usbid
+```
+
+## Building from source
+
+You require a recent Rust toolchain. No ALSA headers are required.
+
+```
+$ cargo build --release
+```
+
+Run the tests with `cargo test`. Set `PICCALILLI_TEST_BANK` to the path of a real bank to include it in the tests.
+
+## To do
+
+* Test on real hardware!
+* Export selected library presets as a bank.
+* Support the Crema. It appears to use the same messages with model ID `0x30`.
+
+The MIDI messages are described in [PROTOCOL.md](PROTOCOL.md).
