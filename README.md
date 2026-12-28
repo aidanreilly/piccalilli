@@ -10,12 +10,12 @@ Piccalilli is an independent project with no connection to Waldorf Music. It doe
 
 ## Installing
 
-Download the latest `.tar.gz` file from the [releases page](https://github.com/aidanreilly/piccalilli/releases/latest), then unpack it and run the install script. For example, for version 0.1.0:
+Download the latest `.tar.gz` file from the [releases page](https://github.com/aidanreilly/piccalilli/releases/latest), then unpack it and run the install script. For example, for version 0.1.1:
 
 ```
-curl -LO https://github.com/aidanreilly/piccalilli/releases/download/0.1.0/piccalilli-0.1.0-x86_64-linux.tar.gz
-tar -xzf piccalilli-0.1.0-x86_64-linux.tar.gz
-cd piccalilli-0.1.0-x86_64-linux
+curl -LO https://github.com/aidanreilly/piccalilli/releases/download/0.1.1/piccalilli-0.1.1-x86_64-linux.tar.gz
+tar -xzf piccalilli-0.1.1-x86_64-linux.tar.gz
+cd piccalilli-0.1.1-x86_64-linux
 ./install.sh
 ```
 
