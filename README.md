@@ -10,10 +10,13 @@ Piccalilli is an independent project with no connection to Waldorf Music. It doe
 
 ## Installing
 
-Unpack the archive and run the install script:
+Download the latest `.tar.gz` file from the [releases page](https://github.com/aidanreilly/piccalilli/releases/latest), then unpack it and run the install script. For example, for version 0.1.0:
 
 ```
-$ ./install.sh
+curl -LO https://github.com/aidanreilly/piccalilli/releases/download/0.1.0/piccalilli-0.1.0-x86_64-linux.tar.gz
+tar -xzf piccalilli-0.1.0-x86_64-linux.tar.gz
+cd piccalilli-0.1.0-x86_64-linux
+./install.sh
 ```
 
 This copies the program to `~/.local/bin/piccalilli` and adds it to your application menu. Run `./install.sh --remove` to uninstall it.
@@ -70,6 +73,13 @@ You require a recent Rust toolchain. No ALSA headers are required.
 
 ```
 $ cargo build --release
+```
+
+To install your build, copy it next to the install script and run the script:
+
+```
+cp target/release/piccalilli .
+./install.sh
 ```
 
 Run the tests with `cargo test`. Set `PICCALILLI_TEST_BANK` to the path of a real bank to include it in the tests.
