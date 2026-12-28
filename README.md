@@ -2,15 +2,11 @@
 
 Piccalilli is a preset librarian for the Waldorf Protein on Linux. You can browse all 360 slots, copy presets to and from a folder on disk, and rename, move, delete, back up and restore them over USB.
 
-## About the name
-
-Waldorf's own librarian is called Chutney. Piccalilli is a British relish of chopped vegetables in a mustard and turmeric sauce, and a close cousin of chutney: both go back to British cooks copying Indian pickles and relishes. It's a different jar from the same shelf.
+Waldorf's own librarian is called Chutney. Piccalilli is a British relish and a close cousin of chutney. It's a different jar from the same shelf.
 
 ## About the project
 
 Piccalilli is an independent project with no connection to Waldorf Music. It does the same job as Waldorf's Chutney, which runs on macOS and Windows only.
-
-> **Note:** Version 0.1.0 has been tested against a simulated Protein and a real `.syx` bank. It hasn't been tested on a real synth yet. **Always** make a backup before you change anything, for example with "Back up all".
 
 ## Installing
 
