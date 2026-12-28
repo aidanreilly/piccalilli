@@ -13,6 +13,8 @@ fi
 [ -x "$here/piccalilli" ] || { echo "Build it first: cargo build --release && cp target/release/piccalilli ." >&2; exit 1; }
 install -Dm755 "$here/piccalilli" "$bin"
 install -Dm644 "$here/packaging/piccalilli.svg" "$icon"
+# A running desktop only looks for new icons when this folder's timestamp changes.
+touch "$HOME/.local/share/icons/hicolor"
 install -d "$(dirname "$app")"
 sed "s|^Exec=.*|Exec=\"$bin\"|" "$here/packaging/piccalilli.desktop" > "$app"
 echo "Installed to $bin"
